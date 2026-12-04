@@ -170,18 +170,30 @@ pub(crate) fn get(
     };
 
     let mut decryption_key = if revision <= 4 {
-        let key = decryption_key_rev1234(
-            password,
-            encrypt_metadata,
-            revision,
-            byte_length,
-            &owner_string,
-            permissions,
-            id,
-        )?;
-        authenticate_user_password_rev234(revision, &key, id, &user_string)?;
+        let user_key = |password: &[u8]| {
+            let key = decryption_key_rev1234(
+                password,
+                encrypt_metadata,
+                revision,
+                byte_length,
+                &owner_string,
+                permissions,
+                id,
+            )?;
+            authenticate_user_password_rev234(revision, &key, id, &user_string)?;
+            Ok(key)
+        };
 
-        key
+        match user_key(password) {
+            Err(DecryptionError::PasswordProtected) => {
+                // Algorithm 7: the password may be the owner's, from which the
+                // padded user password is recovered and authenticated in turn.
+                let user =
+                    user_password_from_owner_rev234(revision, byte_length, password, &owner_string);
+                user_key(&user)?
+            }
+            other => other?,
+        }
     } else {
         decryption_key_rev56(dict, revision, password, &owner_string, &user_string)?
     };
@@ -519,6 +531,54 @@ fn decryption_key_rev1234(
 
     let decryption_key = hash[..byte_length as usize].to_vec();
     Ok(decryption_key)
+}
+
+/// Algorithm 7, steps a) and b): the padded user password recovered from
+/// the `O` entry with `password` taken as the owner password (revision 4
+/// and earlier). It authenticates as the user password, by Algorithm 6,
+/// only where `password` is the owner password.
+fn user_password_from_owner_rev234(
+    revision: u8,
+    byte_length: u16,
+    password: &[u8],
+    owner_string: &object::String<'_>,
+) -> Vec<u8> {
+    // Algorithm 3, steps a) to d): pad or truncate the owner password to 32
+    // bytes and hash it, for revisions >= 3 hashing the whole output 50 more
+    // times, and take its first n bytes as the RC4 key: 5 for revision 2,
+    // else the Length entry's.
+    let mut padded_password = [0_u8; 32];
+    let copy_len = password.len().min(32);
+    padded_password[..copy_len].copy_from_slice(&password[..copy_len]);
+    if copy_len < 32 {
+        padded_password[copy_len..].copy_from_slice(&PASSWORD_PADDING[..(32 - copy_len)]);
+    }
+    let mut hash = md5::calculate(&padded_password);
+    if revision >= 3 {
+        for _ in 0..50 {
+            hash = md5::calculate(&hash);
+        }
+    }
+    let n = match revision {
+        2 => 5,
+        _ => usize::from(byte_length).min(hash.len()),
+    };
+    let key = &hash[..n];
+
+    // Algorithm 7, step b): decrypt O with that key once (revision 2), or 20
+    // times (revision 3 or greater), with each byte of the key XORed with the
+    // iteration counter from 19 down to 0.
+    let mut user = owner_string.as_ref().to_vec();
+    match revision {
+        2 => user = Rc4::new(key).decrypt(&user),
+        _ => {
+            for i in (0..=19_u8).rev() {
+                let round: Vec<u8> = key.iter().map(|byte| byte ^ i).collect();
+                user = Rc4::new(&round).decrypt(&user);
+            }
+        }
+    }
+    user
 }
 
 /// Algorithm 6: Authenticating the user password
